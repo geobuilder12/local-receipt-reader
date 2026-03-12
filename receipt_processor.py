@@ -358,7 +358,7 @@ def review_flagged(flagged_csv: str, output_csv: str):
         print(f"  Raw OCR     : {row['raw_text'][:120]}...")
         print()
 
-        for field in ["date", "store", "amount", "currency", "category"]:
+        for field in ["date", "time", "store", "address", "amount", "currency", "category"]:
             current = row[field]
             new_val = input(f"  {field:10} [{current}]: ").strip()
             if new_val:
