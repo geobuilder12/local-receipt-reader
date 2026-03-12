@@ -51,7 +51,9 @@ IMAGE_EXTS     = {".jpg", ".jpeg", ".png", ".webp", ".heic"}
 
 CONFIDENCE_THRESHOLDS = {
     "date":     0.8,   # stricter — wrong date ruins budget tracking
+    "time":     0.5,   # nice to have but not critical
     "store":    0.6,
+    "address":  0.4,   # often partially visible, be lenient
     "amount":   0.85,  # strictest — money must be right
     "currency": 0.9,
     "category": 0.5,   # loosest — easy to fix manually
@@ -64,7 +66,7 @@ CATEGORIES = [
 
 OUTPUT_CSV     = "receipts_output.csv"
 FLAGGED_CSV    = "receipts_flagged.csv"
-CSV_FIELDS     = ["filename", "date", "store", "amount", "currency",
+CSV_FIELDS     = ["filename", "date", "time", "store", "address", "amount", "currency",
                   "category", "confidence", "flag_reason", "raw_text"]
 
 
@@ -116,17 +118,21 @@ def structure_with_llm(image_path: str, ocr_text: str = "") -> dict:
 
     prompt = f"""You are a receipt data extractor. Analyse this receipt image{' and the pre-extracted text below' if context else ''}.
 
-Extract exactly these fields and return ONLY valid JSON — no markdown, no explanation:
+Extract exactly these fields and return ONLY a raw JSON object — absolutely no markdown, no ```json fences, no explanation, just the JSON:
 
 {{
-  "date":       "YYYY-MM-DD or UNKNOWN",
-  "store":      "Store name in English (translate if Japanese)",
-  "amount":     "Total amount as number only e.g. 1234.56",
-  "currency":   "JPY or USD or EUR etc.",
-  "category":   "one of: {', '.join(CATEGORIES)}",
+  "date":      "YYYY-MM-DD or UNKNOWN",
+  "time":      "HH:MM in 24h format or UNKNOWN",
+  "store":     "Store name in English (translate if Japanese)",
+  "address":   "Full store address as a single string, or UNKNOWN",
+  "amount":    "Total amount as number only e.g. 1234.56",
+  "currency":  "JPY or USD or EUR etc.",
+  "category":  "one of: {', '.join(CATEGORIES)}",
   "confidence": {{
     "date":     0.0-1.0,
+    "time":     0.0-1.0,
     "store":    0.0-1.0,
+    "address":  0.0-1.0,
     "amount":   0.0-1.0,
     "currency": 0.0-1.0,
     "category": 0.0-1.0
@@ -150,12 +156,18 @@ Extract exactly these fields and return ONLY valid JSON — no markdown, no expl
 
         # Strip any accidental markdown fences
         raw = re.sub(r"^```[a-z]*\n?", "", raw, flags=re.MULTILINE)
-        raw = re.sub(r"```$", "", raw, flags=re.MULTILINE).strip()
+        raw = re.sub(r"```", "", raw).strip()
+
+        # Extract just the JSON object if there's surrounding text
+        match = re.search(r'\{.*\}', raw, re.DOTALL)
+        if match:
+            raw = match.group(0)
 
         return json.loads(raw)
 
     except json.JSONDecodeError as e:
-        print(f"    JSON parse error: {e}\n    Raw response: {raw[:200]}")
+        print(f"    JSON parse error: {e}")
+        print(f"    Raw response was:\n---\n{raw[:500]}\n---")
         return {}
     except Exception as e:
         print(f"    Ollama error: {e}")
@@ -242,7 +254,9 @@ def process_image(image_path: str) -> dict:
         return {
             "filename":    Path(image_path).name,
             "date":        "UNKNOWN",
+            "time":        "UNKNOWN",
             "store":       "UNKNOWN",
+            "address":     "UNKNOWN",
             "amount":      "UNKNOWN",
             "currency":    "UNKNOWN",
             "category":    "other",
@@ -265,7 +279,9 @@ def process_image(image_path: str) -> dict:
     return {
         "filename":    Path(image_path).name,
         "date":        data.get("date",     "UNKNOWN"),
+        "time":        data.get("time",     "UNKNOWN"),
         "store":       data.get("store",    "UNKNOWN"),
+        "address":     data.get("address",  "UNKNOWN"),
         "amount":      data.get("amount",   "UNKNOWN"),
         "currency":    data.get("currency", "UNKNOWN"),
         "category":    data.get("category", "other"),
@@ -419,4 +435,24 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    import sys
+    if len(sys.argv) > 1 and sys.argv[1] == "--test-one":
+        # Quick test: run just one image and print raw LLM output
+        # Usage: python3 receipt_processor.py --test-one receipts/IMG_4176.png
+        if len(sys.argv) < 3:
+            print("Usage: python3 receipt_processor.py --test-one <image_path>")
+            sys.exit(1)
+        img = sys.argv[2]
+        print(f"Testing with {img}...")
+        print("\n--- Raw LLM response ---")
+        import base64
+        with open(img, "rb") as f:
+            img_b64 = base64.b64encode(f.read()).decode()
+        response = ollama.chat(
+            model=VISION_MODEL,
+            messages=[{"role": "user", "content": "This is a receipt. Extract: date (YYYY-MM-DD), time (HH:MM 24h), store name in English, address, total amount (number only), currency, category (food/transport/shopping/entertainment/health/utilities/other). Reply with ONLY a raw JSON object, no markdown fences.", "images": [img_b64]}]
+        )
+        print(response["message"]["content"])
+        print("--- End ---")
+    else:
+        main()
