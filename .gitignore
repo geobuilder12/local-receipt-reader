@@ -1,2 +1,7 @@
 receipts/
 receipts (Copy)/
+receipts_output.csv
+receipts_flagged.csv
+venv/
+receipts_output.csv
+receipts_flagged.csv
