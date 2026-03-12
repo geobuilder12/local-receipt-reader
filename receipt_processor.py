@@ -72,6 +72,24 @@ CSV_FIELDS     = ["filename", "date", "time", "store", "address", "amount", "cur
 
 # ── PaddleOCR extraction ───────────────────────────────────────────────────────
 
+def resize_for_paddle(image_path: str, max_side: int = 3500) -> str:
+    """Resize image if too large for PaddleOCR, save to temp file, return path."""
+    try:
+        from PIL import Image
+        import tempfile
+        img = Image.open(image_path)
+        w, h = img.size
+        if max(w, h) > max_side:
+            scale = max_side / max(w, h)
+            img = img.resize((int(w * scale), int(h * scale)), Image.LANCZOS)
+            tmp = tempfile.NamedTemporaryFile(suffix=".png", delete=False)
+            img.save(tmp.name)
+            return tmp.name
+    except Exception:
+        pass
+    return image_path
+
+
 def extract_text_paddle(image_path: str) -> tuple[str, float]:
     """
     Returns (extracted_text, mean_confidence).
@@ -81,10 +99,14 @@ def extract_text_paddle(image_path: str) -> tuple[str, float]:
         return "", 0.0
 
     try:
-        import logging
+        import logging, os
         logging.getLogger("ppocr").setLevel(logging.ERROR)
+        resized_path = resize_for_paddle(image_path)
         ocr = PaddleOCR(lang="japan")
-        result = ocr.predict(image_path)
+        result = ocr.predict(resized_path)
+        if resized_path != image_path:
+            try: os.unlink(resized_path)
+            except: pass
 
         lines, confidences = [], []
         # New API returns a list of result dicts
@@ -200,12 +222,16 @@ def evaluate_confidence(data: dict, ocr_mean_conf: float) -> tuple[float, list[s
     if amount_str and amount_str != "UNKNOWN":
         try:
             amt = float(amount_str.replace(",", ""))
+            currency = data.get("currency", "")
             if amt <= 0:
                 flags.append("amount<=0")
-            elif data.get("currency") == "JPY" and amt > 100_000:
+            elif currency == "JPY" and amt > 100_000:
                 flags.append("amount unusually large for JPY")
-            elif data.get("currency") != "JPY" and amt > 1_000:
+            elif currency != "JPY" and amt > 1_000:
                 flags.append("amount unusually large")
+            # Flag suspiciously small JPY amounts — likely misidentified USD
+            elif currency == "JPY" and amt < 100 and amt > 0:
+                flags.append(f"currency may be wrong — {amt} JPY is unusually small, possibly USD")
         except ValueError:
             flags.append("amount not numeric")
 
@@ -225,9 +251,12 @@ def evaluate_confidence(data: dict, ocr_mean_conf: float) -> tuple[float, list[s
     ocr_weight = 0.3 if ocr_mean_conf > 0 else 0.0
     overall   = (llm_mean * (1 - ocr_weight)) + (ocr_mean_conf * ocr_weight)
 
-    if data.get("notes") and any(w in data["notes"].lower()
-                                  for w in ["blurry", "unclear", "possible", "unsure"]):
-        flags.append(f"model notes: {data['notes']}")
+    # Only flag notes that indicate real data uncertainty, not cosmetic observations
+    if data.get("notes"):
+        note = data["notes"].lower()
+        critical_words = ["cannot read", "unreadable", "missing", "unsure", "uncertain"]
+        if any(w in note for w in critical_words):
+            flags.append(f"model notes: {data['notes']}")
 
     return round(overall, 3), flags
 
@@ -450,7 +479,7 @@ if __name__ == "__main__":
             img_b64 = base64.b64encode(f.read()).decode()
         response = ollama.chat(
             model=VISION_MODEL,
-            messages=[{"role": "user", "content": "This is a receipt. Extract: date (YYYY-MM-DD), time (HH:MM 24h), store name in English, address, total amount (number only), currency, category (food/transport/shopping/entertainment/health/utilities/other). Reply with ONLY a raw JSON object, no markdown fences.", "images": [img_b64]}]
+            messages=[{"role": "user", "content": "This is a receipt. Please extract: date, store name, total amount, currency, and category (food/transport/shopping/entertainment/health/utilities/other). Reply with only a JSON object.", "images": [img_b64]}]
         )
         print(response["message"]["content"])
         print("--- End ---")
