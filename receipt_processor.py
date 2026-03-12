@@ -331,19 +331,28 @@ def write_csv(rows: list[dict], path: str):
 
 # ── Interactive review mode ────────────────────────────────────────────────────
 
-def review_flagged(flagged_csv: str, output_csv: str):
+def review_flagged(flagged_csv: str, output_csv: str, review_all: bool = False):
     """
     Load flagged rows, let user correct them interactively, then merge back.
+    Pass review_all=True to re-review already-reviewed rows from the main CSV.
     """
-    if not Path(flagged_csv).exists():
-        print(f"No flagged file found at {flagged_csv}")
-        return
-
-    with open(flagged_csv, newline="", encoding="utf-8") as f:
-        rows = list(csv.DictReader(f))
+    if review_all:
+        # Pull all rows from main output for re-review
+        if not Path(output_csv).exists():
+            print(f"No output file found at {output_csv}")
+            return
+        with open(output_csv, newline="", encoding="utf-8") as f:
+            rows = list(csv.DictReader(f))
+        print(f"  Re-reviewing all {len(rows)} rows from {output_csv}")
+    else:
+        if not Path(flagged_csv).exists():
+            print(f"No flagged file found at {flagged_csv}")
+            return
+        with open(flagged_csv, newline="", encoding="utf-8") as f:
+            rows = list(csv.DictReader(f))
 
     if not rows:
-        print("No flagged rows to review.")
+        print("No rows to review.")
         return
 
     print(f"\n{'='*60}")
@@ -355,11 +364,12 @@ def review_flagged(flagged_csv: str, output_csv: str):
     for i, row in enumerate(rows, 1):
         print(f"\n[{i}/{len(rows)}] {row['filename']}")
         print(f"  Flag reason : {row['flag_reason']}")
-        print(f"  Raw OCR     : {row['raw_text'][:120]}...")
+        if row.get('raw_text', '').strip():
+            print(f"  Raw OCR     : {row['raw_text'][:120]}")
         print()
 
         for field in ["date", "time", "store", "address", "amount", "currency", "category"]:
-            current = row[field]
+            current = row.get(field, "UNKNOWN")
             new_val = input(f"  {field:10} [{current}]: ").strip()
             if new_val:
                 row[field] = new_val
@@ -388,11 +398,17 @@ def main():
     parser = argparse.ArgumentParser(description="Hybrid receipt processor")
     parser.add_argument("--input",  default="./receipts", help="Folder of receipt images")
     parser.add_argument("--output", default=OUTPUT_CSV,   help="Output CSV path")
-    parser.add_argument("--review", action="store_true",  help="Review flagged rows interactively")
-    parser.add_argument("--model",  default=VISION_MODEL, help="Ollama model name")
+    parser.add_argument("--review",    action="store_true", help="Review flagged rows interactively")
+    parser.add_argument("--review-all", action="store_true", help="Re-review ALL rows in output CSV")
+    parser.add_argument("--reprocess", nargs="+",            help="Force reprocess specific filenames e.g. --reprocess IMG_4177.png IMG_4181.png")
+    parser.add_argument("--model",  default=VISION_MODEL,   help="Ollama model name")
     args = parser.parse_args()
 
     VISION_MODEL = args.model
+
+    if args.review_all:
+        review_flagged(FLAGGED_CSV, args.output, review_all=True)
+        return
 
     if args.review:
         review_flagged(FLAGGED_CSV, args.output)
@@ -419,6 +435,12 @@ def main():
         with open(args.output, newline="", encoding="utf-8") as f:
             existing_rows = list(csv.DictReader(f))
             already_done = {r["filename"] for r in existing_rows}
+
+    # --reprocess forces specific files to be re-run even if already done
+    force_reprocess = set(args.reprocess) if args.reprocess else set()
+    already_done -= force_reprocess
+    if force_reprocess:
+        existing_rows = [r for r in existing_rows if r["filename"] not in force_reprocess]
 
     pending = [p for p in images if p.name not in already_done]
     skipped = len(images) - len(pending)
